@@ -1,0 +1,1515 @@
+import bpy
+from mathutils import Vector
+from .. import bone_utils
+from .. import bone_map_and_group
+
+# D骨与主骨的对应关系(主骨名 -> D骨名)，支持 .L/.R 和 左/右 两种格式。
+D_BONE_PAIRS = [
+    # (主骨后缀/前缀, D骨名)，侧边由代码动态拼接
+    ("足", "足D"),
+    ("ひざ", "ひざD"),
+    ("足首", "足首D"),
+]
+
+# D骨长度相对于主骨长度的比例(来自目标 PMX 参考模型)
+D_BONE_LENGTH_RATIO = {
+    "足D": 0.193,
+    "ひざD": 0.200,
+    "足首D": 0.796,
+}
+
+SIDES = [
+    (".L", "左"),
+    (".R", "右"),
+]
+
+# 2.5 阶段2：只允许归并进此白名单(上半身及以下，跳过颈部和手臂)。
+# 注意：腰キャンセル不在此列，它只在阶段4里从足D位置派生，不接收 unused 骨归并。
+LOWER_BODY_TARGETS = {
+    "上半身", "上半身1", "上半身2", "上半身3", "下半身",
+    "足.L", "足.R",
+    "ひざ.L", "ひざ.R",
+    "足首.L", "足首.R",
+    "足D.L", "足D.R",
+    "ひざD.L", "ひざD.R",
+    "足首D.L", "足首D.R",
+    "足先EX.L", "足先EX.R",
+}
+
+# Phase 2 专用候选集：使用主骨（足/ひざ/足首）而非 D 骨。
+# 5.2 在 5.1 之前执行：unused 权重先合并到主骨，5.1 再把主骨复制到 D 骨。
+# 不用 D 骨的原因：足D 线段靠近臀部，会把臀部顶点误吸入 D 骨。
+# 包含手臂/肩部骨骼：foretwist/muscle_elbow/xtra07 系列骨骼紧邻肘部/肩部，需要这些候选。
+PHASE2_TARGETS = {
+    "上半身", "上半身1", "上半身2", "上半身3", "下半身",
+    "足.L", "足.R",
+    "ひざ.L", "ひざ.R",
+    "足首.L", "足首.R",
+    "足先EX.L", "足先EX.R",
+    "肩.L", "肩.R",
+    "腕.L", "腕.R",
+    "ひじ.L", "ひじ.R",
+}
+
+# 强制目标映射：骨骼名称包含 key 时，直接整骨转移到指定骨骼，不做逐顶点距离判断。
+# 适用于位置语义明确、不需要分割的 unused 骨骼。
+FORCED_TARGETS = {
+    "pelvis": "下半身",   # 骨盆所有顶点 → 下半身
+}
+
+# 需要 per-vertex 拆分的 unused 骨骼名称关键字。
+# 只有这些骨骼跨越两个区域（臀部+大腿），才需要逐顶点判断分配到哪根骨骼。
+# 其余 unused 骨骼一律使用整骨转移（质心找最近骨骼，全部顶点一起迁移）。
+SPLIT_BONES = set()  # 当前无需按顶点拆分的骨骼
+
+# 保留清单: 这些 unused 辅助骨不做 merge, 权重原地保留。
+# XPS 源模型给关节处加的辅助变形骨, 有自己的独特轴方向和权重分布。
+# 原则: 不要轻易切权重 (CLAUDE.md)。保留它们作为额外 deform bone,
+# 通过父链继承旋转, 得到与 XPS 一致的变形效果。
+# 足D 权重占比低 (2.7% vs 目标 15.1%) 是 mesh 密度差异, 不是 bug。
+PRESERVE_HELPER_KEYWORDS = (
+    "xtra04", "xtra02",       # 胯部/大腿内侧辅助 (parent=thigh), 853/850 verts
+    "xtra08", "xtra08opp",    # 臀部/大腿外侧辅助 (parent=pelvis), 1082/1228 verts
+    "muscle_elbow",           # 肘部辅助, 权重量极小 (36v 级), 不参与 twist
+    # 说明: xtra07/xtra07pp 及 foretwist 系列已被 twist 算法 (complete_twist_bones)
+    # 按位置识别 rename 到 腕捩/手捩 系列, 不再出现在 unused 命名空间。
+)
+
+# per-vertex 拆分时的候选集限制（备用，当前 SPLIT_BONES 为空）。
+SPLIT_BONE_TARGETS = {}
+
+def _body_height(armature):
+    """计算体高 (頭.head.z - 足首.L.head.z)，用于将绝对阈值改为体高比例。
+    返回 Blender 单位的体高。如果找不到骨骼则返回 1.35 (Inase 基准值)。"""
+    head_bone = armature.data.bones.get('頭')
+    ankle_bone = armature.data.bones.get('足首.L') or armature.data.bones.get('足首.R')
+    if head_bone and ankle_bone:
+        h = (armature.matrix_world @ head_bone.head_local).z
+        a = (armature.matrix_world @ ankle_bone.head_local).z
+        return max(h - a, 0.1)  # 防止除零
+    return 1.35  # fallback: Inase 基准
+
+
+def _point_to_segment_dist(point, seg_head, seg_tail):
+    """计算点到线段的最近距离"""
+    seg = seg_tail - seg_head
+    seg_len_sq = seg.length_squared
+    if seg_len_sq < 1e-8:
+        return (point - seg_head).length
+    t = max(0.0, min(1.0, (point - seg_head).dot(seg) / seg_len_sq))
+    nearest_pt = seg_head + t * seg
+    return (point - nearest_pt).length
+
+
+def _vertex_centroid(bone_name, mesh_objects):
+    """返回顶点组的加权质心(world space),无权重时返回 None"""
+    total = Vector((0, 0, 0))
+    w_sum = 0.0
+    for mesh in mesh_objects:
+        vg = mesh.vertex_groups.get(bone_name)
+        if not vg:
+            continue
+        for v in mesh.data.vertices:
+            for g in v.groups:
+                if g.group == vg.index and g.weight > 0:
+                    total += mesh.matrix_world @ v.co * g.weight
+                    w_sum += g.weight
+    return (total / w_sum) if w_sum > 0 else None
+
+def _get_main_bone_name(armature, base, side_suffix, side_prefix):
+    """优先 .L/.R 格式，再找左/右前缀格式。"""
+    name_suffix = base + side_suffix          # 足.L
+    name_prefix = side_prefix + base          # 左足
+    bones = armature.data.bones
+    if bones.get(name_suffix):
+        return name_suffix
+    if bones.get(name_prefix):
+        return name_prefix
+    return None
+
+def _vg_has_weight(mesh_obj, vg_name):
+    vg = mesh_obj.vertex_groups.get(vg_name)
+    if not vg:
+        return False
+    for v in mesh_obj.data.vertices:
+        for g in v.groups:
+            if g.group == vg.index and g.weight > 0:
+                return True
+    return False
+
+
+# ─── 2.2:补全 D骨 ─────────────────────────────────────────────────────
+
+class OBJECT_OT_complete_d_bones(bpy.types.Operator):
+    """检测并补全 D骨(足D/ひざD/足首D),并从主骨复制权重"""
+    bl_idname = "object.complete_d_bones"
+    bl_label = "Complete D-Bones"
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({"ERROR"}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        created = []
+        skipped = []
+
+        print("[CTMMD 4] ===== Step 4: Create D-Bones =====")
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_bones = obj.data.edit_bones
+
+        for base, d_base in D_BONE_PAIRS:
+            for side_suffix, side_prefix in SIDES:
+                d_name = d_base + side_suffix
+                main_name = _get_main_bone_name(obj, base, side_suffix, side_prefix)
+
+                if edit_bones.get(d_name):
+                    skipped.append(d_name + " 已存在")
+                    continue
+                if not main_name or not edit_bones.get(main_name):
+                    skipped.append(d_name + " 主骨不存在")
+                    continue
+
+                main_eb = edit_bones[main_name]
+                cancel_name = "腰キャンセル" + side_suffix
+                if not edit_bones.get(cancel_name):
+                    print(f"[CTMMD 4]   WARNING: {cancel_name} not found, D-bone parent will use 下半身. Run Step 2 first.")
+                parent_name = cancel_name if edit_bones.get(cancel_name) else "下半身"
+
+                parent_d = None
+                for _, prev_d_base in D_BONE_PAIRS:
+                    if prev_d_base + side_suffix == d_name:
+                        break
+                    prev_d = edit_bones.get(prev_d_base + side_suffix)
+                    if prev_d:
+                        parent_d = prev_d
+
+                actual_parent = parent_d.name if parent_d else parent_name
+                main_length = (main_eb.tail - main_eb.head).length
+                ratio = D_BONE_LENGTH_RATIO.get(d_base, 0.2)
+                # D骨朝上（PMX标准：D骨方向与主骨相反，朝+Z）
+                d_tail = main_eb.head.copy()
+                d_tail.z += main_length * ratio
+                bone_utils.create_or_update_bone(
+                    edit_bones,
+                    d_name,
+                    main_eb.head.copy(),
+                    d_tail,
+                    use_connect=False,
+                    parent_name=actual_parent,
+                    use_deform=True,
+                )
+                eb = edit_bones[d_name]
+                head_str = f"({eb.head.x:.3f},{eb.head.y:.3f},{eb.head.z:.3f})"
+                print(f"[CTMMD 4]   Created: {d_name:<12} head={head_str}  parent={actual_parent}  source={main_name}")
+                created.append(d_name)
+
+        # 足先EX: D骨系つま先延伸，parent=足首D
+        for side_suffix, side_prefix in SIDES:
+            ex_name = "足先EX" + side_suffix
+            ankle_d_name = "足首D" + side_suffix
+            tsumasaki_name = _get_main_bone_name(obj, "つま先", side_suffix, side_prefix)
+            ankle_d_eb = edit_bones.get(ankle_d_name)
+            tsumasaki_eb = edit_bones.get(tsumasaki_name) if tsumasaki_name else None
+            if edit_bones.get(ex_name):
+                skipped.append(ex_name + " 已存在")
+                continue
+            if not ankle_d_eb:
+                skipped.append(ex_name + " 足首D不存在")
+                continue
+            if tsumasaki_eb:
+                ex_head = tsumasaki_eb.head.copy()
+                ex_tail = tsumasaki_eb.tail.copy()
+            else:
+                # fallback: 足首D tail + forward offset
+                ex_head = ankle_d_eb.tail.copy()
+                ex_tail = ex_head + Vector((0, -_body_height(obj) * 0.037, 0))
+            bone_utils.create_or_update_bone(edit_bones, ex_name, ex_head, ex_tail,
+                use_connect=False, parent_name=ankle_d_name, use_deform=True)
+            print(f"[CTMMD 4]   Created: {ex_name:<12} parent={ankle_d_name}")
+            created.append(ex_name)
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # D 骨 is_tip (显示为末端点)
+        # 足先EX 不设 is_tip (目标 PMX 中 足先EX.is_tip=False)
+        for name in created:
+            if name.startswith("足先EX"):
+                continue
+            pb = obj.pose.bones.get(name)
+            if pb:
+                pb.mmd_bone.is_tip = True
+
+        print(f"[CTMMD 4] D-bone creation complete: created {len(created)}, skipped {len(skipped)}")
+        for s in skipped:
+            print(f"[CTMMD 4]   Skipped: {s}")
+        self.report({"INFO"}, f"Created {len(created)} D-bones. Run Step 7 for weight assignment.")
+        return {'FINISHED'}
+
+
+class OBJECT_OT_complete_hip_cancel_bones(bpy.types.Operator):
+    """补全腰キャンセル骨骼(抵消腰部旋转的控制骨)"""
+    bl_idname = "object.complete_hip_cancel_bones"
+    bl_label = "Complete Hip Cancel Bones"
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({"ERROR"}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        bpy.ops.object.mode_set(mode='EDIT')
+        edit_bones = obj.data.edit_bones
+
+        lower_body = edit_bones.get("下半身")
+        if not lower_body:
+            bpy.ops.object.mode_set(mode='OBJECT')
+            self.report({'ERROR'}, "Lower body bone not found. Run Step 2 first.")
+            return {'CANCELLED'}
+
+
+        body_h = _body_height(obj)
+        print("[CTMMD 5] ===== Step 5: Create Hip Cancel Bones =====")
+        created = 0
+        log = []
+        for side_suffix in [".L", ".R"]:
+            cancel_name = "腰キャンセル" + side_suffix
+            if edit_bones.get(cancel_name):
+                log.append((cancel_name, "已存在,跳过"))
+                continue
+
+            # 位置与足D相同(参考目标 PMX)，tail 固定向上
+            fd_bone = edit_bones.get("足D" + side_suffix)
+            if fd_bone:
+                head = fd_bone.head.copy()
+                tail = Vector((head.x, head.y, head.z + (fd_bone.tail - fd_bone.head).length))
+            else:
+                head = lower_body.head.copy()
+                tail = lower_body.tail.copy()
+
+            bone_utils.create_or_update_bone(
+                edit_bones, cancel_name,
+                head, tail,
+                use_connect=False,
+                parent_name="下半身",
+                use_deform=True
+            )
+            pos_src = f"足D{side_suffix}" if fd_bone else "下半身(fallback)"
+            head_str = f"({head.x:.3f},{head.y:.3f},{head.z:.3f})"
+            log.append((cancel_name, f"新建  head={head_str}  位置来源={pos_src}  父=下半身"))
+            created += 1
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # 腰キャンセル: is_tip + hide (控制骨, 用户不直接操作)
+        for side in (".L", ".R"):
+            name = f"腰キャンセル{side}"
+            b = obj.data.bones.get(name)
+            if b:
+                b.hide = True
+                obj.pose.bones[name].mmd_bone.is_tip = True
+
+        print("[CTMMD 5] Hip cancel summary:")
+        for name, note in log:
+            print(f"[CTMMD 5]   {name}  {note}")
+
+        self.report({"INFO"}, f"Hip cancel bones: created {created}, existing {len(log)-created}")
+        return {'FINISHED'}
+
+
+MMD_BONE_NAMES = set(bone_map_and_group.mmd_bone_map.values())
+
+def _guess_side(bone, mesh_objects, body_height=1.35):
+    """根据骨骼下顶点的平均 X 坐标判断左右侧. 返 'L'/'R'/None"""
+    x_vals = []
+    for mesh in mesh_objects:
+        vg = mesh.vertex_groups.get(bone.name)
+        if not vg:
+            continue
+        for v in mesh.data.vertices:
+            for g in v.groups:
+                if g.group == vg.index and g.weight > 0:
+                    x_vals.append((mesh.matrix_world @ v.co).x)
+    if not x_vals:
+        return None
+    avg_x = sum(x_vals) / len(x_vals)
+    # 阈值基于体高的 0.7%（Inase 基准: 1.35 × 0.007 ≈ 0.01）
+    side_threshold = body_height * 0.007
+    if avg_x > side_threshold:
+        return 'L'
+    if avg_x < -side_threshold:
+        return 'R'
+    return None
+
+
+def _side_of_mmd_bone(bone_name):
+    """判断 MMD 骨骼名称的侧边. 返 'L'/'R'/None"""
+    if bone_name.startswith("左") or bone_name.endswith(".L"):
+        return 'L'
+    if bone_name.startswith("右") or bone_name.endswith(".R"):
+        return 'R'
+    return None
+
+
+def _is_leg_bone(name):
+    """判断骨骼名称是否为腿/膝/踝类骨骼（用于Z上限过滤：臀部顶点不应被分配到腿骨）"""
+    LEG_KEYWORDS = ["足", "ひざ"]
+    for kw in LEG_KEYWORDS:
+        if kw in name:
+            return True
+    return False
+
+
+def _merge_weights_additive(mesh_obj, src_name, dst_name):
+    """将 src_name 顶点组权重加法合并到 dst_name (上限1.0), 返回受影响顶点数"""
+    src_vg = mesh_obj.vertex_groups.get(src_name)
+    if not src_vg:
+        return 0
+    dst_vg = mesh_obj.vertex_groups.get(dst_name) or mesh_obj.vertex_groups.new(name=dst_name)
+    count = 0
+    for v in mesh_obj.data.vertices:
+        src_w = 0.0
+        for g in v.groups:
+            if g.group == src_vg.index:
+                src_w = g.weight
+                break
+        if src_w <= 0:
+            continue
+        # 读取目标现有权重
+        dst_w = 0.0
+        for g in v.groups:
+            if g.group == dst_vg.index:
+                dst_w = g.weight
+                break
+        new_w = min(src_w + dst_w, 1.0)
+        dst_vg.add([v.index], new_w, 'REPLACE')
+        count += 1
+    return count
+
+
+class OBJECT_OT_assign_weights(bpy.types.Operator):
+    """统一分配权重: D骨 <- 主骨, unused骨并入目标, 下半身清理"""
+    bl_idname = "object.assign_weights"
+    bl_label = "Assign Weights"
+
+    DISTANCE_THRESHOLD: bpy.props.FloatProperty(default=0.15)
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({"ERROR"}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({"ERROR"}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        # 计算体高，用于将所有距离阈值改为比例值（通用化）
+        body_h = _body_height(obj)
+
+        print("[CTMMD 8] ===== Step 8: Unified Weight Assignment =====")
+        print("[CTMMD 8] -- 8.1: unused -> main bones --")
+
+        print("[CTMMD 8] ===== 8.1: unused bones -> target bones (per-vertex) =====")
+        all_unused_names = {b.name for b in obj.data.bones if b.name.startswith("unused ")}
+
+        # 保留辅助骨: 匹配 PRESERVE_HELPER_KEYWORDS 的 unused 骨骼不做 merge,
+        # 权重原地保留, 作为额外 deform bone 进入 PMX。
+        preserved_bones = [
+            b.name for b in obj.data.bones
+            if b.name.startswith("unused ")
+            and any(kw in b.name.lower() for kw in PRESERVE_HELPER_KEYWORDS)
+        ]
+        if preserved_bones:
+            print(f"[CTMMD 8] Preserved {len(preserved_bones)} helper bones (no merge):")
+            for n in preserved_bones:
+                print(f"[CTMMD 8]   [KEEP] {n}")
+
+        unused_bones = [
+            b for b in obj.data.bones
+            if b.name.startswith("unused ") and b.use_deform
+            and b.name not in preserved_bones
+            and any(_vg_has_weight(m, b.name) for m in mesh_objects)
+        ]
+
+        cleared_bones = set()  # Phase 7.2 完成后填充，此处初始化供 Phase 7.1 候选过滤使用
+        target_candidates = []
+        for candidate in obj.data.bones:
+            if candidate.name in all_unused_names or not candidate.use_deform:
+                continue
+            if candidate.name in cleared_bones:
+                continue
+            if candidate.name not in PHASE2_TARGETS:
+                continue
+            ch = obj.matrix_world @ candidate.head_local
+            ct = obj.matrix_world @ candidate.tail_local
+            target_candidates.append((candidate.name, ch, ct))
+
+        merged_count = 0
+        skipped_count = 0
+        fallback_warnings = []  # 收集超阈值骨骼，步骤结束后提示人工处理
+
+        for bone in unused_bones:
+            # ── 强制目标检查 ──
+            forced_target = None
+            for kw, tgt in FORCED_TARGETS.items():
+                if kw in bone.name.lower() and obj.data.bones.get(tgt):
+                    forced_target = tgt; break
+            if forced_target:
+                total_moved = 0
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    dst_vg = mesh.vertex_groups.get(forced_target) or mesh.vertex_groups.new(name=forced_target)
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        total_moved += 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+                obj.data.bones[bone.name].use_deform = False
+                print(f"[CTMMD 8] [FORCED] {bone.name:<30} -> {forced_target} ({total_moved} verts)")
+                merged_count += 1
+                continue
+
+            src_pos = _vertex_centroid(bone.name, mesh_objects) or (obj.matrix_world @ bone.head_local)
+            best_name, best_dist = None, float('inf')
+            for cname, ch, ct in target_candidates:
+                dist = _point_to_segment_dist(src_pos, ch, ct)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_name = cname
+
+            if not best_name:
+                print(f"[CTMMD 8] [WARN] {bone.name:<30} no candidate, skipped")
+                skipped_count += 1
+                continue
+            src_side = _guess_side(bone, mesh_objects, body_h)
+            if best_dist >= self.DISTANCE_THRESHOLD:
+                vcount = sum(
+                    1 for mesh in mesh_objects
+                    for v in mesh.data.vertices
+                    for g in v.groups
+                    if mesh.vertex_groups.get(bone.name) and
+                       g.group == mesh.vertex_groups[bone.name].index and g.weight > 0.01
+                )
+                fallback_warnings.append((bone.name, best_dist, best_name, src_pos.z, vcount))
+                print(f"[CTMMD 8] [SKIP] {bone.name:<30} dist {best_dist:.3f}m > threshold, Z={src_pos.z:.3f}, nearest={best_name}, {vcount} verts — 需人工处理")
+                skipped_count += 1
+                continue
+            # ── 判断是否需要 per-vertex 拆分 ──
+            needs_split = any(kw in bone.name.lower() for kw in SPLIT_BONES)
+
+            dst_counts = {}
+            if needs_split:
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        vw = mesh.matrix_world @ v.co
+
+                        # SPLIT_BONE_TARGETS 限制：该骨骼有专用候选集时，先过滤掉非目标
+                        bone_split_targets = None
+                        for kw, tgts in SPLIT_BONE_TARGETS.items():
+                            if kw in bone.name.lower():
+                                bone_split_targets = tgts
+                                break
+                        if bone_split_targets:
+                            restricted = [(n, h, t) for n, h, t in target_candidates if n in bone_split_targets]
+                            filtered = restricted if restricted else target_candidates
+                        else:
+                            filtered = target_candidates
+
+                        if src_side and not bone_split_targets:
+                            same_side = [(n, h, t) for n, h, t in filtered
+                                         if _side_of_mmd_bone(n) == src_side or _side_of_mmd_bone(n) is None]
+                            if same_side:
+                                filtered = same_side
+
+                        # Z上限过滤：臀部顶点(Z超过腿骨顶端+0.05)不进腿骨
+                        HIP_TOLERANCE = body_h * 0.037
+                        z_filtered = [(n, h, t) for n, h, t in filtered
+                                      if not (_is_leg_bone(n) and vw.z > max(h.z, t.z) + HIP_TOLERANCE)]
+                        if z_filtered:
+                            filtered = z_filtered
+
+                        # Z下限过滤（通用保底）：顶点Z低于上半身头部+0.07时不进上半身系列
+                        # 主要防止其他模型的臀部顶点因X偏移被上半身吸走
+                        UPPER_BODY_FLOOR = body_h * 0.052
+                        UPPER_BODY_KEYWORDS = {"上半身", "上半身1", "上半身2", "上半身3"}
+                        ub_floor_filtered = []
+                        for n, h, t in filtered:
+                            if n in UPPER_BODY_KEYWORDS:
+                                ub_head_z = min(h.z, t.z)
+                                if vw.z < ub_head_z + UPPER_BODY_FLOOR:
+                                    continue
+                            ub_floor_filtered.append((n, h, t))
+                        if ub_floor_filtered:
+                            filtered = ub_floor_filtered
+
+                        v_best_name, v_best_dist = None, float('inf')
+                        for cname, ch, ct in filtered:
+                            dist = _point_to_segment_dist(vw, ch, ct)
+                            if dist < v_best_dist:
+                                v_best_dist = dist; v_best_name = cname
+                        if not v_best_name: continue
+
+                        dst_vg = mesh.vertex_groups.get(v_best_name) or mesh.vertex_groups.new(name=v_best_name)
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        dst_counts[v_best_name] = dst_counts.get(v_best_name, 0) + 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+            else:
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    dst_vg = mesh.vertex_groups.get(best_name) or mesh.vertex_groups.new(name=best_name)
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        dst_counts[best_name] = dst_counts.get(best_name, 0) + 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+
+            obj.data.bones[bone.name].use_deform = False
+            total_verts = sum(dst_counts.values())
+            mode_str = "SPLIT" if needs_split else "WHOLE"
+            dist_str = f"质心距{best_dist:.3f}m"
+            dst_str = "  ".join(f"{n}({c}v)" for n, c in sorted(dst_counts.items(), key=lambda x: -x[1]))
+            print(f"[CTMMD 8] [{mode_str}] {bone.name:<30} -> {dst_str}  [{dist_str}, {total_verts} verts]")
+            merged_count += 1
+
+        print(f"[CTMMD 8] Phase 2 summary: merged {merged_count}, skipped {skipped_count}")
+        if fallback_warnings:
+            print(f"[CTMMD 8] ⚠️  以下 {len(fallback_warnings)} 根骨骼距离超阈值，已跳过，需人工处理：")
+            for bname, dist, nearest, bz, vcount in fallback_warnings:
+                print(f"[CTMMD 8]   ✗ {bname:<35} dist={dist:.3f}m  Z={bz:.3f}  最近候选={nearest}  顶点数={vcount}")
+            print(f"[CTMMD 8]   → 可加入 FORCED_TARGETS 指定目标，或手动在权重绘制里处理")
+
+        print("[CTMMD 8] ===== 8.2: main bones -> D-bones =====")
+        cleared_bones = set()
+        for base, d_base in D_BONE_PAIRS:
+            for side_suffix, side_prefix in SIDES:
+                d_name = d_base + side_suffix
+                main_name = _get_main_bone_name(obj, base, side_suffix, side_prefix)
+                if not main_name:
+                    print(f"[CTMMD 8]   {d_name}: source bone not found, skipped")
+                    continue
+                total = 0
+                for mesh in mesh_objects:
+                    total += bone_utils.copy_vertex_group_weights(mesh, main_name, d_name)
+                for mesh in mesh_objects:
+                    main_vg = mesh.vertex_groups.get(main_name)
+                    d_vg = mesh.vertex_groups.get(d_name)
+                    if not main_vg or not d_vg:
+                        continue
+                    d_verts = [
+                        v.index for v in mesh.data.vertices
+                        for g in v.groups if g.group == d_vg.index and g.weight > 0
+                    ]
+                    if d_verts:
+                        main_vg.remove(d_verts)
+                cleared_bones.add(main_name)
+                print(f"[CTMMD 8]   {main_name} -> {d_name}  {total} verts, source cleared")
+
+        print("[CTMMD 8] ===== Phase 3: Clear Hip Cancel Weights =====")
+        for side_suffix in [".L", ".R"]:
+            cancel_name = "腰キャンセル" + side_suffix
+            cleared = 0
+            for mesh in mesh_objects:
+                cancel_vg = mesh.vertex_groups.get(cancel_name)
+                if cancel_vg:
+                    all_verts = [
+                        v.index for v in mesh.data.vertices
+                        for g in v.groups if g.group == cancel_vg.index and g.weight > 0
+                    ]
+                    if all_verts:
+                        cancel_vg.remove(all_verts)
+                        cleared += len(all_verts)
+            print(f"[CTMMD 8]   {cancel_name}: cleared {cleared} vertex weights (constraint-driven bone)")
+
+        print("[CTMMD 8] ===== Phase 4: Fix Stray Weights =====")
+        stray_threshold = body_h * 0.185
+        stray_fixed_total = 0
+
+        target_bones_ws = []
+        for candidate in obj.data.bones:
+            if candidate.name in LOWER_BODY_TARGETS and candidate.use_deform:
+                h = obj.matrix_world @ candidate.head_local
+                t = obj.matrix_world @ candidate.tail_local
+                target_bones_ws.append((candidate.name, h, t))
+
+        for mesh in mesh_objects:
+            fixed_count = 0
+            mmd_deform_vgs = [
+                vg for vg in mesh.vertex_groups
+                if not vg.name.startswith("unused ")
+                and obj.data.bones.get(vg.name)
+                and obj.data.bones[vg.name].use_deform
+                and vg.name not in LOWER_BODY_TARGETS
+                and not any(k in vg.name.lower() for k in ["足", "ひざ", "腰", "d.", "thightwist", "thigh_twist"])
+            ]
+
+            for vg in mmd_deform_vgs:
+                bone = obj.data.bones.get(vg.name)
+                if not bone:
+                    continue
+                bone_h_ws = obj.matrix_world @ bone.head_local
+                bone_t_ws = obj.matrix_world @ bone.tail_local
+
+                stray_verts = []
+                for v in mesh.data.vertices:
+                    src_w = next((g.weight for g in v.groups if g.group == vg.index), 0.0)
+                    if src_w <= 0.001:
+                        continue
+                    vw = mesh.matrix_world @ v.co
+                    dist = _point_to_segment_dist(vw, bone_h_ws, bone_t_ws)
+                    if dist > stray_threshold:
+                        stray_verts.append((v, src_w, vw))
+
+                if not stray_verts:
+                    continue
+
+                for v, src_w, vw in stray_verts:
+                    best_name, best_dist = None, float('inf')
+                    for tname, th, tt in target_bones_ws:
+                        dist = _point_to_segment_dist(vw, th, tt)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_name = tname
+                    if not best_name:
+                        continue
+                    dst_vg = mesh.vertex_groups.get(best_name) or mesh.vertex_groups.new(name=best_name)
+                    cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                    dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                    vg.add([v.index], 0.0, 'REPLACE')
+                    fixed_count += 1
+
+                print(f"[CTMMD 8]   {vg.name:<30} -> moved {len(stray_verts):>4} stray verts to nearest target")
+
+            stray_fixed_total += fixed_count
+
+        print(f"[CTMMD 8] Phase 4 complete: fixed {stray_fixed_total} stray verts")
+
+        print("[CTMMD 8] ===== Phase 5: Lower Body Cleanup =====")
+        # 只在 D 骨权重严格大于 下半身权重 时才删 下半身 权重。
+        # 保留胯部自然过渡区 (下半身=0.6 + 足D=0.3 类型的顶点),
+        # 对应"不切权重"原则: 保留 XPS 原始的权重分布, 不因 D 骨有权重就删下半身。
+        # 绝对阈值 (>= 0.1) 已移除: 之前会误删 Reika 胯部顶点 3510 个导致臀部变形错误。
+        d_bone_names = [d_base + s for _, d_base in D_BONE_PAIRS for s, _ in SIDES]
+        total_removed = 0
+        for mesh in mesh_objects:
+            lower_vg = mesh.vertex_groups.get("下半身")
+            if not lower_vg:
+                continue
+            d_vg_indices = {mesh.vertex_groups[n].index for n in d_bone_names if mesh.vertex_groups.get(n)}
+            verts_to_remove = []
+            for v in mesh.data.vertices:
+                lower_w = next((g.weight for g in v.groups if g.group == lower_vg.index), 0.0)
+                if lower_w <= 0:
+                    continue
+                max_d_w = max((g.weight for g in v.groups if g.group in d_vg_indices), default=0.0)
+                # D 骨权重严格大于 下半身权重 → 删 下半身
+                if max_d_w > lower_w:
+                    verts_to_remove.append(v.index)
+            if verts_to_remove:
+                lower_vg.remove(verts_to_remove)
+                total_removed += len(verts_to_remove)
+                print(f"[CTMMD 8]   {mesh.name}: removed {len(verts_to_remove)} D-bone-dominant lower-body verts")
+
+        # ===== Phase 6: 把 全ての親 上的权重 RENAME 到 頭 =====
+        # XPS 源模型常把部分顶点（通常是头发末梢/发饰）挂在 root ground 上,
+        # 步骤1 把它重命名为 全ての親。但 全ての親 是控制骨, 不 deform 也不跟随
+        # 任何骨骼, 导致这些顶点完全静止。
+        #
+        # 之前用"空间最近 deform 骨"迁移, 但容易把头发顶点错误地分配给跨身体的
+        # 辅助骨 (比如 unused bip001 xtra07pp 是肩部辅助骨但 tail 延伸到脖子,
+        # 头发顶点被错误地跟着手臂转)。
+        #
+        # 改用 RENAME 策略: 直接把每个 mesh 的 全ての親 顶点组重命名为 頭。
+        # XPS 的 root weights 几乎总是头发/发饰这种"应该跟着头动"的部件,
+        # rename 一步到位, 不需要任何空间计算。
+        print("[CTMMD 8] ===== Phase 6: Rename 全ての親 -> 頭 =====")
+        all_parent_migrated = 0
+        if obj.data.bones.get("頭"):
+            for mesh in mesh_objects:
+                root_vg = mesh.vertex_groups.get("全ての親")
+                if not root_vg:
+                    continue
+                # 计算受影响顶点数 (用于报告)
+                affected = sum(
+                    1 for v in mesh.data.vertices
+                    if any(g.group == root_vg.index and g.weight > 0.001 for g in v.groups)
+                )
+                if affected == 0:
+                    continue
+                # 如果 mesh 已有 頭 顶点组, 把 全ての親 的权重 add 进去
+                head_vg = mesh.vertex_groups.get("頭")
+                if head_vg:
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == root_vg.index), 0.0)
+                        if src_w <= 0.001:
+                            continue
+                        cur_dst = next((g.weight for g in v.groups if g.group == head_vg.index), 0.0)
+                        head_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                    mesh.vertex_groups.remove(root_vg)
+                else:
+                    # 没有 頭 顶点组, 直接 rename
+                    root_vg.name = "頭"
+                all_parent_migrated += affected
+                print(f"[CTMMD 8]   {mesh.name}: renamed/merged 全ての親 -> 頭 ({affected} verts)")
+        else:
+            print("[CTMMD 8]   skipped (頭 bone not found)")
+
+        # 注: 之前有 Phase 7 vertex_group_smooth 胯部/腿部权重平滑, 是
+        # "unused xtra04 被 merge 到 足.L 后轴向错反导致剪切" 的 workaround。
+        # 现在 step 8.1 通过 PRESERVE_HELPER_KEYWORDS 保留这些辅助骨不做 merge,
+        # 权重原地保留, 从根本解决问题, Phase 7 已移除。
+
+        # ===== Phase 7+8: twist 权重梯度分配 =====
+        print("[CTMMD 8] ===== Phase 7: Upper arm twist split =====")
+        bpy.ops.object.split_upper_arm_twist_weights()
+        print("[CTMMD 8] ===== Phase 8: Forearm twist split =====")
+        bpy.ops.object.split_forearm_twist_weights()
+
+        print("[CTMMD 8] ===== Weight Assignment Complete =====")
+        self.report({'INFO'}, f"Weight assignment complete: merged {merged_count} unused bones, fixed {stray_fixed_total} stray verts, removed {total_removed} lower-body verts, migrated {all_parent_migrated} 全ての親 verts")
+        return {'FINISHED'}
+
+
+
+# 上半身3 权重分配参数（从实际骨骼位置动态读取，不再硬编码绝对 Z 坐标）
+UPPER3_SOURCE_BONES = ["上半身", "上半身1", "上半身2", "上半身3"]
+UPPER3_TARGET_BONE = "上半身3"
+
+
+class OBJECT_OT_assign_upper3_weights(bpy.types.Operator):
+    """将上半身链高 Z 区域的权重重新分配给上半身3。"""
+    bl_idname = "object.assign_upper3_weights"
+    bl_label = "Assign Upper3 Weights"
+
+    mode: bpy.props.EnumProperty(
+        name="模式",
+        items=[
+            ('HARD_CUT', '硬切', '上半身3.head 以上的的顶点权重全部移入上半身3'),
+            ('PROPORTIONAL', '渐变过渡', '在过渡区 上半身2.tail ~ 上半身3.head 内线性混合'),
+        ],
+        default='HARD_CUT'
+    )
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({"ERROR"}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({"ERROR"}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        # 从实际骨骼位置读取 Z 坐标（不再硬编码 1.3118 / 1.2725）
+        upper3_bone = obj.data.bones.get('上半身3')
+        upper2_bone = obj.data.bones.get('上半身2')
+        if not upper3_bone:
+            self.report({"ERROR"}, "上半身3 bone not found")
+            return {'CANCELLED'}
+
+
+        body_h = _body_height(obj)
+        UPPER3_HEAD_Z = (obj.matrix_world @ upper3_bone.head_local).z
+        if upper2_bone:
+            UPPER3_BLEND_START_Z = (obj.matrix_world @ upper2_bone.tail_local).z
+        else:
+            UPPER3_BLEND_START_Z = UPPER3_HEAD_Z - _body_height(obj) * 0.03
+
+        mode_label = "硬切" if self.mode == 'HARD_CUT' else "渐变过渡"
+        print(f"[CTMMD 2.6] ===== Upper Body 3 Weight Assignment ({mode_label}) =====")
+        print(f"[CTMMD 2.6]   Source bones: {UPPER3_SOURCE_BONES}")
+        print(f"[CTMMD 2.6]   Target bone: {UPPER3_TARGET_BONE}")
+        if self.mode == 'HARD_CUT':
+            print(f"[CTMMD 2.6]   Cut line: Z > {UPPER3_HEAD_Z:.4f}")
+        else:
+            print(f"[CTMMD 2.6]   Blend zone: Z=[{UPPER3_BLEND_START_Z:.4f}, {UPPER3_HEAD_Z:.4f}]")
+
+        total_transferred = 0
+        total_vertices = 0
+
+        for mesh in mesh_objects:
+            dst_vg = mesh.vertex_groups.get(UPPER3_TARGET_BONE) or mesh.vertex_groups.new(name=UPPER3_TARGET_BONE)
+
+            mesh_transferred = 0
+            mesh_vertices = 0
+
+            for src_name in UPPER3_SOURCE_BONES:
+                src_vg = mesh.vertex_groups.get(src_name)
+                if not src_vg:
+                    continue
+
+                for v in mesh.data.vertices:
+                    src_w = 0.0
+                    for g in v.groups:
+                        if g.group == src_vg.index:
+                            src_w = g.weight
+                            break
+                    if src_w <= 0:
+                        continue
+
+                    z = (mesh.matrix_world @ v.co).z
+
+                    if self.mode == 'HARD_CUT':
+                        if z <= UPPER3_HEAD_Z:
+                            continue
+                        ratio = 1.0
+                    else:
+                        if z <= UPPER3_BLEND_START_Z:
+                            continue
+                        if z >= UPPER3_HEAD_Z:
+                            ratio = 1.0
+                        else:
+                            ratio = (z - UPPER3_BLEND_START_Z) / (UPPER3_HEAD_Z - UPPER3_BLEND_START_Z)
+
+                    transfer_w = src_w * ratio
+                    remain_w = src_w * (1.0 - ratio)
+
+                    dst_w = 0.0
+                    for g in v.groups:
+                        if g.group == dst_vg.index:
+                            dst_w = g.weight
+                            break
+                    new_dst_w = min(dst_w + transfer_w, 1.0)
+
+                    dst_vg.add([v.index], new_dst_w, 'REPLACE')
+                    if remain_w > 0.001:
+                        src_vg.add([v.index], remain_w, 'REPLACE')
+                    else:
+                        src_vg.remove([v.index])
+
+                    mesh_transferred += transfer_w
+                    mesh_vertices += 1
+
+            total_transferred += mesh_transferred
+            total_vertices += mesh_vertices
+            if mesh_vertices > 0:
+                print(f"[CTMMD 2.6]   {mesh.name}: processed {mesh_vertices} verts, transferred {mesh_transferred:.1f} weight")
+
+        print("[CTMMD 2.6] ===== Complete =====")
+        for src_name in UPPER3_SOURCE_BONES + [UPPER3_TARGET_BONE]:
+            zs = []
+            cnt = 0
+            for mesh in mesh_objects:
+                vg = mesh.vertex_groups.get(src_name)
+                if not vg:
+                    continue
+                for v in mesh.data.vertices:
+                    for g in v.groups:
+                        if g.group == vg.index and g.weight > 0.01:
+                            zs.append((mesh.matrix_world @ v.co).z)
+                            cnt += 1
+            if cnt:
+                print(f"[CTMMD 2.6]   {src_name:<6}: {cnt:5d} verts  Z=[{min(zs):.3f}, {max(zs):.3f}]")
+            else:
+                print(f"[CTMMD 2.6]   {src_name:<6}: 0 verts")
+
+        self.report({"INFO"}, f"Upper body 3 weight assignment complete ({mode_label}): processed {total_vertices} verts")
+        return {'FINISHED'}
+
+
+# ─── 5.1: 阶段1 - D骨赋值 ──────────────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase1(bpy.types.Operator):
+    """阶段1:从主骨复制权重到D骨,清零主骨"""
+    bl_idname = "object.assign_weights_phase1"
+    bl_label = "5.2 主骨→D骨"
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        print("[CTMMD 8.2] ===== Phase 1: D-bones <- Main Bones =====")
+
+        for base, d_base in D_BONE_PAIRS:
+            for side_suffix, side_prefix in SIDES:
+                d_name = d_base + side_suffix
+                main_name = _get_main_bone_name(obj, base, side_suffix, side_prefix)
+                if not main_name:
+                    print(f"[CTMMD 8.2]   {d_name}: source bone not found, skipped")
+                    continue
+                total = 0
+                for mesh in mesh_objects:
+                    n = bone_utils.copy_vertex_group_weights(mesh, main_name, d_name)
+                    total += n
+                for mesh in mesh_objects:
+                    main_vg = mesh.vertex_groups.get(main_name)
+                    d_vg = mesh.vertex_groups.get(d_name)
+                    if not main_vg or not d_vg:
+                        continue
+                    d_verts = [v.index for v in mesh.data.vertices
+                               for g in v.groups if g.group == d_vg.index and g.weight > 0]
+                    if d_verts:
+                        main_vg.remove(d_verts)
+                print(f"[CTMMD 8.2]   {d_name} <- {main_name}  {total} verts, source cleared")
+
+        print("[CTMMD 8.2] ===== Phase 1 Complete =====")
+        self.report({'INFO'}, "Phase 1 complete: D-bone weights copied. Check the result in Weight Paint.")
+        return {'FINISHED'}
+
+
+# ─── 5.2: 阶段2 - unused合并 ────────────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase2(bpy.types.Operator):
+    """阶段2:将unused骨的权重逐顶点分配到最近的目标骨"""
+    bl_idname = "object.assign_weights_phase2"
+    bl_label = "5.1 Unused→主骨"
+
+    DISTANCE_THRESHOLD: bpy.props.FloatProperty(default=0.15)
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+
+        body_h = _body_height(obj)
+        print("[CTMMD 8.1] ===== Phase 2: unused bones -> target bones (per-vertex) =====")
+        all_unused_names = {b.name for b in obj.data.bones if b.name.startswith("unused ")}
+        unused_bones = [
+            b for b in obj.data.bones
+            if b.name.startswith("unused ") and b.use_deform
+            and any(_vg_has_weight(m, b.name) for m in mesh_objects)
+        ]
+
+        target_candidates = []
+        for candidate in obj.data.bones:
+            if candidate.name in all_unused_names or not candidate.use_deform:
+                continue
+            if candidate.name not in PHASE2_TARGETS:
+                continue
+            ch = obj.matrix_world @ candidate.head_local
+            ct = obj.matrix_world @ candidate.tail_local
+            target_candidates.append((candidate.name, ch, ct))
+
+        merged_count = 0
+        skipped_count = 0
+        fallback_warnings = []  # 收集超阈值骨骼，步骤结束后提示人工处理
+
+        for bone in unused_bones:
+            # ── 强制目标检查：骨骼名包含关键字时直接整骨转移，不做距离判断 ──
+            forced_target = None
+            for kw, tgt in FORCED_TARGETS.items():
+                if kw in bone.name.lower() and obj.data.bones.get(tgt):
+                    forced_target = tgt; break
+            if forced_target:
+                total_moved = 0
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    dst_vg = mesh.vertex_groups.get(forced_target) or mesh.vertex_groups.new(name=forced_target)
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        total_moved += 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+                obj.data.bones[bone.name].use_deform = False
+                print(f"[CTMMD 8.1] [FORCED] {bone.name:<30} -> {forced_target} ({total_moved} verts)")
+                merged_count += 1
+                continue
+
+            src_pos = _vertex_centroid(bone.name, mesh_objects) or (obj.matrix_world @ bone.head_local)
+            best_name, best_dist = None, float('inf')
+            for cname, ch, ct in target_candidates:
+                d = _point_to_segment_dist(src_pos, ch, ct)
+                if d < best_dist:
+                    best_dist = d; best_name = cname
+            if not best_name:
+                print(f"[CTMMD 8.1] [WARN] {bone.name:<30} no candidate, skipped")
+                skipped_count += 1
+                continue
+            src_side = _guess_side(bone, mesh_objects, body_h)
+
+            if best_dist >= self.DISTANCE_THRESHOLD:
+                # 超阈值：跳过自动处理，记录到 fallback_warnings 提示人工处理
+                vcount = sum(
+                    1 for mesh in mesh_objects
+                    for v in mesh.data.vertices
+                    for g in v.groups
+                    if mesh.vertex_groups.get(bone.name) and
+                       g.group == mesh.vertex_groups[bone.name].index and g.weight > 0.01
+                )
+                fallback_warnings.append((bone.name, best_dist, best_name, src_pos.z, vcount))
+                print(f"[CTMMD 8.1] [SKIP] {bone.name:<30} dist {best_dist:.3f}m > threshold, Z={src_pos.z:.3f}, nearest={best_name}, {vcount} verts — 需人工处理")
+                skipped_count += 1
+                continue
+
+            # ── 判断是否需要 per-vertex 拆分 ──
+            needs_split = any(kw in bone.name.lower() for kw in SPLIT_BONES)
+
+            dst_counts = {}
+            if needs_split:
+                # per-vertex 拆分：每个顶点单独找最近候选（含Z上限过滤）
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        vw = mesh.matrix_world @ v.co
+
+                        # SPLIT_BONE_TARGETS 限制：该骨骼有专用候选集时，先过滤掉非目标
+                        bone_split_targets = None
+                        for kw, tgts in SPLIT_BONE_TARGETS.items():
+                            if kw in bone.name.lower():
+                                bone_split_targets = tgts
+                                break
+                        if bone_split_targets:
+                            restricted = [(n, h, t) for n, h, t in target_candidates if n in bone_split_targets]
+                            filtered = restricted if restricted else target_candidates
+                        else:
+                            filtered = target_candidates
+
+                        if src_side and not bone_split_targets:
+                            same_side = [(n, h, t) for n, h, t in filtered
+                                         if _side_of_mmd_bone(n) == src_side or _side_of_mmd_bone(n) is None]
+                            if same_side:
+                                filtered = same_side
+
+                        # Z上限过滤：臀部顶点(Z超过腿骨顶端+0.05)不进腿骨
+                        HIP_TOLERANCE = body_h * 0.037
+                        z_filtered = [(n, h, t) for n, h, t in filtered
+                                      if not (_is_leg_bone(n) and vw.z > max(h.z, t.z) + HIP_TOLERANCE)]
+                        if z_filtered:
+                            filtered = z_filtered
+
+                        # Z下限过滤（通用保底）：顶点Z低于上半身头部+0.07时不进上半身系列
+                        UPPER_BODY_FLOOR = body_h * 0.052
+                        UPPER_BODY_KEYWORDS = {"上半身", "上半身1", "上半身2", "上半身3"}
+                        ub_floor_filtered = []
+                        for n, h, t in filtered:
+                            if n in UPPER_BODY_KEYWORDS:
+                                ub_head_z = min(h.z, t.z)
+                                if vw.z < ub_head_z + UPPER_BODY_FLOOR:
+                                    continue
+                            ub_floor_filtered.append((n, h, t))
+                        if ub_floor_filtered:
+                            filtered = ub_floor_filtered
+
+                        v_best_name, v_best_dist = None, float('inf')
+                        for cname, ch, ct in filtered:
+                            d = _point_to_segment_dist(vw, ch, ct)
+                            if d < v_best_dist:
+                                v_best_dist = d; v_best_name = cname
+                        if not v_best_name: continue
+
+                        dst_vg = mesh.vertex_groups.get(v_best_name) or mesh.vertex_groups.new(name=v_best_name)
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        dst_counts[v_best_name] = dst_counts.get(v_best_name, 0) + 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+            else:
+                # 整骨转移：全部顶点统一迁移到 best_name
+                for mesh in mesh_objects:
+                    src_vg = mesh.vertex_groups.get(bone.name)
+                    if not src_vg: continue
+                    dst_vg = mesh.vertex_groups.get(best_name) or mesh.vertex_groups.new(name=best_name)
+                    verts_to_clear = []
+                    for v in mesh.data.vertices:
+                        src_w = next((g.weight for g in v.groups if g.group == src_vg.index), 0.0)
+                        if src_w <= 0.001: continue
+                        cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                        dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                        verts_to_clear.append(v.index)
+                        dst_counts[best_name] = dst_counts.get(best_name, 0) + 1
+                    if verts_to_clear:
+                        src_vg.remove(verts_to_clear)
+
+            obj.data.bones[bone.name].use_deform = False
+            total_verts = sum(dst_counts.values())
+            mode_str = "SPLIT" if needs_split else "WHOLE"
+            dist_str = f"质心距{best_dist:.3f}m"
+            dst_str = "  ".join(f"{n}({c}v)" for n, c in sorted(dst_counts.items(), key=lambda x: -x[1]))
+            print(f"[CTMMD 8.1] [{mode_str}] {bone.name:<30} -> {dst_str}  [{dist_str}, {total_verts} verts]")
+            merged_count += 1
+
+        print(f"[CTMMD 8.1] ===== Phase 2 Complete: merged {merged_count}, skipped {skipped_count} =====")
+        if fallback_warnings:
+            print(f"[CTMMD 8.1] ⚠️  以下 {len(fallback_warnings)} 根骨骼距离超阈值，已跳过，需人工处理：")
+            for bname, dist, nearest, bz, vcount in fallback_warnings:
+                print(f"[CTMMD 8.1]   ✗ {bname:<35} dist={dist:.3f}m  Z={bz:.3f}  最近候选={nearest}  顶点数={vcount}")
+            print(f"[CTMMD 8.1]   → 可加入 FORCED_TARGETS 指定目标，或手动在权重绘制里处理")
+        self.report({'INFO'}, f"Phase 2: merged {merged_count}, skipped {skipped_count}" +
+                    (f", ⚠️ {len(fallback_warnings)} need manual fix" if fallback_warnings else ""))
+        return {'FINISHED'}
+
+
+# ─── 5.3: 阶段3 - 腰キャンセル清空 ──────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase3(bpy.types.Operator):
+    """阶段3:清空腰キャンセル权重(通过约束工作,无需直接权重)"""
+    bl_idname = "object.assign_weights_phase3"
+    bl_label = "5.3 腰キャンセル清空"
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        print("[CTMMD 8.3] ===== Phase 3: Clear Hip Cancel Weights =====")
+        for side_suffix in [".L", ".R"]:
+            cancel_name = "腰キャンセル" + side_suffix
+            cleared = 0
+            for mesh in mesh_objects:
+                cancel_vg = mesh.vertex_groups.get(cancel_name)
+                if cancel_vg:
+                    all_verts = [v.index for v in mesh.data.vertices
+                                 for g in v.groups if g.group == cancel_vg.index and g.weight > 0]
+                    if all_verts:
+                        cancel_vg.remove(all_verts)
+                        cleared += len(all_verts)
+            print(f"[CTMMD 8.3]   {cancel_name}: cleared {cleared} vertex weights")
+
+        print("[CTMMD 8.3] ===== Phase 3 Complete =====")
+        self.report({'INFO'}, "Phase 3 complete: hip cancel weights cleared")
+        return {'FINISHED'}
+
+
+# ─── 5.4: 阶段4 - 迷路权重修复 ──────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase4(bpy.types.Operator):
+    """阶段4:修复迷路权重(顶点在空间上远离骨骼但权重挂在其上)"""
+    bl_idname = "object.assign_weights_phase4"
+    bl_label = "5.4 迷路权重修复"
+
+    STRAY_THRESHOLD: bpy.props.FloatProperty(default=0.25)
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        print("[CTMMD 8.4] ===== Phase 4: Fix Stray Weights =====")
+
+        target_bones_ws = []
+        for candidate in obj.data.bones:
+            if candidate.name in LOWER_BODY_TARGETS and candidate.use_deform:
+                h = obj.matrix_world @ candidate.head_local
+                t = obj.matrix_world @ candidate.tail_local
+                target_bones_ws.append((candidate.name, h, t))
+
+        stray_fixed_total = 0
+        for mesh in mesh_objects:
+            fixed_count = 0
+            mmd_deform_vgs = [
+                vg for vg in mesh.vertex_groups
+                if not vg.name.startswith("unused ")
+                and obj.data.bones.get(vg.name)
+                and obj.data.bones[vg.name].use_deform
+                and vg.name not in LOWER_BODY_TARGETS
+                and not any(k in vg.name.lower() for k in ["足", "ひざ", "腰", "d.", "thightwist", "thigh_twist"])
+            ]
+
+            for vg in mmd_deform_vgs:
+                bone = obj.data.bones.get(vg.name)
+                if not bone:
+                    continue
+                bone_h_ws = obj.matrix_world @ bone.head_local
+                bone_t_ws = obj.matrix_world @ bone.tail_local
+
+                stray_verts = []
+                for v in mesh.data.vertices:
+                    src_w = next((g.weight for g in v.groups if g.group == vg.index), 0.0)
+                    if src_w <= 0.001:
+                        continue
+                    vw = mesh.matrix_world @ v.co
+                    dist = _point_to_segment_dist(vw, bone_h_ws, bone_t_ws)
+                    if dist > self.STRAY_THRESHOLD:
+                        stray_verts.append((v, src_w, vw, dist))
+
+                if not stray_verts:
+                    continue
+
+                # 统计迁移目标分布（用于 log 汇总）
+                dst_counts = {}   # {dst_bone_name: count}
+                dst_z_ranges = {} # {dst_bone_name: [min_z, max_z]}
+                for v, src_w, vw, stray_dist in stray_verts:
+                    best_name, best_dist = None, float('inf')
+                    for tname, th, tt in target_bones_ws:
+                        d = _point_to_segment_dist(vw, th, tt)
+                        if d < best_dist:
+                            best_dist = d
+                            best_name = tname
+                    if not best_name:
+                        continue
+                    dst_vg = mesh.vertex_groups.get(best_name) or mesh.vertex_groups.new(name=best_name)
+                    cur_dst = next((g.weight for g in v.groups if g.group == dst_vg.index), 0.0)
+                    dst_vg.add([v.index], min(cur_dst + src_w, 1.0), 'REPLACE')
+                    vg.add([v.index], 0.0, 'REPLACE')
+                    fixed_count += 1
+                    dst_counts[best_name] = dst_counts.get(best_name, 0) + 1
+                    zr = dst_z_ranges.setdefault(best_name, [vw.z, vw.z])
+                    zr[0] = min(zr[0], vw.z)
+                    zr[1] = max(zr[1], vw.z)
+
+                # 详细 log：来源骨骼、迁移去向、顶点Z范围、迷路距离范围
+                src_dists = [d for _, _, _, d in stray_verts]
+                dist_min, dist_max = min(src_dists), max(src_dists)
+                src_z_vals = [vw.z for _, _, vw, _ in stray_verts]
+                src_z_min, src_z_max = min(src_z_vals), max(src_z_vals)
+                dst_str = "  ".join(
+                    f"{n}({c}v Z={dst_z_ranges[n][0]:.2f}~{dst_z_ranges[n][1]:.2f})"
+                    for n, c in sorted(dst_counts.items(), key=lambda x: -x[1])
+                )
+                print(f"[CTMMD 8.4]   ✗ {vg.name:<25} {len(stray_verts):>4}v "
+                      f"dist={dist_min:.2f}~{dist_max:.2f}m  "
+                      f"Z={src_z_min:.2f}~{src_z_max:.2f}  "
+                      f"→ {dst_str}")
+
+            stray_fixed_total += fixed_count
+
+        if stray_fixed_total == 0:
+            print(f"[CTMMD 8.4] ✓ 无迷路权重（所有顶点距所属骨骼均在 {self.STRAY_THRESHOLD}m 以内）")
+        print(f"[CTMMD 8.4] ===== Phase 4 Complete: fixed {stray_fixed_total} stray verts =====")
+        self.report({'INFO'}, f"Phase 4 complete: fixed {stray_fixed_total} stray verts")
+        return {'FINISHED'}
+
+
+# ─── 5.5: 阶段5 - 下半身清理 ────────────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase5(bpy.types.Operator):
+    """阶段5:从下半身移除已被D骨覆盖的顶点"""
+    bl_idname = "object.assign_weights_phase5"
+    bl_label = "5.5 下半身清理"
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        print("[CTMMD 8.5] ===== Phase 5: Lower Body Cleanup =====")
+        d_bone_names = [d_base + s for _, d_base in D_BONE_PAIRS for s, _ in SIDES]
+        total_removed = 0
+        for mesh in mesh_objects:
+            lower_vg = mesh.vertex_groups.get("下半身")
+            if not lower_vg:
+                continue
+            d_vg_indices = {mesh.vertex_groups[n].index for n in d_bone_names if mesh.vertex_groups.get(n)}
+            verts_to_remove = [
+                v.index for v in mesh.data.vertices
+                if any(g.group in d_vg_indices and g.weight > 0 for g in v.groups)
+            ]
+            if verts_to_remove:
+                lower_vg.remove(verts_to_remove)
+                total_removed += len(verts_to_remove)
+                print(f"[CTMMD 8.5]   {mesh.name}: removed {len(verts_to_remove)} D-bone-covered lower-body verts")
+
+        print(f"[CTMMD 8.5] ===== Phase 5 Complete: removed {total_removed} verts =====")
+        self.report({'INFO'}, f"Phase 5 complete: removed {total_removed} lower-body verts")
+        return {'FINISHED'}
+
+
+# ─── 8.6: 阶段6 - 未处理顶点组诊断 ──────────────────────────────────────────────────
+
+class OBJECT_OT_assign_weights_phase6(bpy.types.Operator):
+    """扫描仍有权重的 unused 骨骼（5.1 尚未处理的），按会怎么处理输出诊断到 log，不修改任何权重"""
+    bl_idname = "object.assign_weights_phase6"
+    bl_label = "5.6 未处理诊断"
+
+    DISTANCE_THRESHOLD: bpy.props.FloatProperty(default=0.15)
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "Please select an armature object")
+            return {'CANCELLED'}
+
+        mesh_objects = [
+            o for o in bpy.data.objects
+            if o.type == 'MESH' and any(
+                m.type == 'ARMATURE' and m.object == obj
+                for m in o.modifiers
+            )
+        ]
+        if not mesh_objects:
+            self.report({'ERROR'}, "No skinned mesh objects found")
+            return {'CANCELLED'}
+
+        print("[CTMMD 8.6] ===== Phase 6: Unprocessed Vertex Group Diagnostic =====")
+
+        # 收集仍有权重的 unused 骨骼（use_deform=True + verts>0）
+        all_unused_names = {b.name for b in obj.data.bones if b.name.startswith("unused ")}
+        remaining = []
+        for b in obj.data.bones:
+            if not b.name.startswith("unused ") or not b.use_deform:
+                continue
+            vcount = sum(
+                1 for mesh in mesh_objects
+                for v in mesh.data.vertices
+                for g in v.groups
+                if mesh.vertex_groups.get(b.name) and
+                   g.group == mesh.vertex_groups[b.name].index and g.weight > 0.01
+            )
+            if vcount > 0:
+                remaining.append((b, vcount))
+
+        if not remaining:
+            print("[CTMMD 8.6] OK: all unused bones processed, no remaining weights")
+            self.report({'INFO'}, "8.6: no remaining unused bones")
+            return {'FINISHED'}
+
+        # build candidate list (same logic as 5.1)
+        target_candidates = []
+        for candidate in obj.data.bones:
+            if candidate.name in all_unused_names or not candidate.use_deform:
+                continue
+            if candidate.name not in PHASE2_TARGETS:
+                continue
+            ch = obj.matrix_world @ candidate.head_local
+            ct = obj.matrix_world @ candidate.tail_local
+            target_candidates.append((candidate.name, ch, ct))
+
+        print(f"[CTMMD 8.6] found {len(remaining)} unused bones with remaining weights:")
+
+        forced_list = []
+        would_skip = []
+        would_process = []
+
+        for bone, vcount in remaining:
+            forced_target = None
+            for kw, tgt in FORCED_TARGETS.items():
+                if kw in bone.name.lower() and obj.data.bones.get(tgt):
+                    forced_target = tgt
+                    break
+            if forced_target:
+                forced_list.append((bone.name, vcount, forced_target))
+                print(f"[CTMMD 8.6]   FORCED  {bone.name:<35} {vcount:>5}v  -> {forced_target}")
+                continue
+
+            src_pos = _vertex_centroid(bone.name, mesh_objects) or (obj.matrix_world @ bone.head_local)
+            best_name, best_dist = None, float('inf')
+            for cname, ch, ct in target_candidates:
+                d = _point_to_segment_dist(src_pos, ch, ct)
+                if d < best_dist:
+                    best_dist = d
+                    best_name = cname
+
+            if not best_name:
+                print(f"[CTMMD 8.6]   WARN    {bone.name:<35} {vcount:>5}v  -> no candidate found")
+                continue
+
+            needs_split = any(kw in bone.name.lower() for kw in SPLIT_BONES)
+            mode = "SPLIT" if needs_split else "WHOLE"
+
+            if best_dist >= self.DISTANCE_THRESHOLD:
+                would_skip.append((bone.name, vcount, best_name, best_dist, src_pos.z))
+                print(f"[CTMMD 8.6]   SKIP    {bone.name:<35} {vcount:>5}v  dist={best_dist:.3f}m  Z={src_pos.z:.3f}  nearest={best_name}")
+            else:
+                would_process.append((bone.name, vcount, best_name, best_dist, mode))
+                print(f"[CTMMD 8.6]   {mode:<6}  {bone.name:<35} {vcount:>5}v  dist={best_dist:.3f}m  -> {best_name}")
+
+        print(f"[CTMMD 8.6] ---------------------------------------------------------")
+        print(f"[CTMMD 8.6] summary: FORCED={len(forced_list)}  auto={len(would_process)}  manual={len(would_skip)}")
+        if would_skip:
+            print(f"[CTMMD 8.6] WARNING: {len(would_skip)} bones exceed distance threshold, need manual fix:")
+            for bname, vc, nearest, dist, bz in would_skip:
+                print(f"[CTMMD 8.6]   SKIP  {bname:<35} {vc:>4}v  dist={dist:.3f}m  Z={bz:.3f}  suggested={nearest}")
+        if would_process:
+            print(f"[CTMMD 8.6] INFO: {len(would_process)} bones can still be processed by step 8.1:")
+            for bname, vc, nearest, dist, mode in would_process:
+                print(f"[CTMMD 8.6]   {mode:<6}  {bname:<35} {vc:>4}v  dist={dist:.3f}m  -> {nearest}")
+
+        self.report({'INFO'}, f"8.6: {len(remaining)} remaining ({len(would_skip)} manual, {len(would_process)} auto, {len(forced_list)} forced)")
+        return {'FINISHED'}
